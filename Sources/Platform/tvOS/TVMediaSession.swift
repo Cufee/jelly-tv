@@ -37,33 +37,4 @@ enum PlatformMediaSession {
     static func releasePlaybackAudio() {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
-
-    /// Reports audio interruptions and lost routes as player commands: pause when one begins or when
-    /// headphones disconnect (instead of blasting the TV speakers), play when the system says to resume.
-    /// `interruption.ended` is reported even without a command so the session can be reclaimed.
-    static func observeInterruptions(_ handler: @escaping @MainActor (String, RemoteCommand?) -> Void) {
-        let nc = NotificationCenter.default
-        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { note in
-            guard let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-            let rawOptions = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
-            Task { @MainActor in
-                switch type {
-                case .began:
-                    handler("interruption.began", .pause)
-                case .ended:
-                    handler("interruption.ended", options.contains(.shouldResume) ? .play : nil)
-                @unknown default:
-                    break
-                }
-            }
-        }
-        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { note in
-            guard let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
-                  reason == .oldDeviceUnavailable else { return }
-            Task { @MainActor in handler("route.oldDeviceUnavailable", .pause) }
-        }
-    }
 }

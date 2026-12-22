@@ -8,7 +8,6 @@ import MediaPlayer
 public final class NowPlayingCoordinator {
     public static let shared = NowPlayingCoordinator()
     private var registered = false
-    private var sessionObserversInstalled = false
     private var lastCommandAt: [String: Date] = [:]
     private var commandHandler: ((RemoteCommand, RecordedRemoteEvent) -> Void)?
 
@@ -27,7 +26,6 @@ public final class NowPlayingCoordinator {
         // being found: a start that fails never takes the speakers from other apps.
         registerCommandsIfNeeded()
         setCommandsEnabled(true)
-        installAudioSessionObserversIfNeeded()
     }
 
     /// Hands the speakers back to other apps (the error screen, or leaving the player).
@@ -83,17 +81,6 @@ public final class NowPlayingCoordinator {
         cc.seekBackwardCommand.isEnabled = enabled
         cc.changePlaybackPositionCommand.isEnabled = enabled
         cc.changePlaybackRateCommand.isEnabled = enabled
-    }
-
-    private func installAudioSessionObserversIfNeeded() {
-        guard !sessionObserversInstalled else { return }
-        sessionObserversInstalled = true
-        PlatformMediaSession.observeInterruptions { [weak self] key, command in
-            guard let self, self.commandHandler != nil else { return }
-            // The session is taken back by the play that follows (engine.play reasserts it), never
-            // here: the player may be on its error screen by now.
-            if let command { self.emitDedup(key, command: command) }
-        }
     }
 
     private func emitDedup(_ key: String, command: RemoteCommand, detail: String = "") {

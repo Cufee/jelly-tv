@@ -60,6 +60,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     public private(set) var currentTime: Double = 0
     public private(set) var duration: Double = 0
     public private(set) var isPaused: Bool = true
+    public private(set) var pauseRequested = false
     public private(set) var eofReached: Bool = false
     public private(set) var endReason: PlaybackEndReason = .none
     public private(set) var effectiveAudioVideoDuration: Double?
@@ -74,6 +75,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     public private(set) var preferredDisplayCriteria: DisplayCriteria?
 
     private let surfaceView: MPVMetalHostView
+    private let headphones = HeadphonePlayback()
     private var mpv: OpaquePointer?
     private var wakeupBox: Unmanaged<MPVWakeupBox>?
 
@@ -146,6 +148,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     isolated deinit {
+        stopObservingAudio()
         if let mpv {
             mpv_set_wakeup_callback(mpv, nil, nil)
             mpv_terminate_destroy(mpv)
@@ -155,6 +158,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
 
     /// Explicitly destroys the underlying mpv instance (useful for short-lived diagnostic probes).
     public func shutdown() {
+        stopObservingAudio()
         guard let mpv else { return }
         self.mpv = nil
         mpv_set_wakeup_callback(mpv, nil, nil)
@@ -193,10 +197,10 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         // file's track choice, so a track picked in one title never decides the next one's.
         loadedTrackOptions = "aid=\(audioTrack),sid=\(subtitleTrack)"
         requestedTracks = (audioTrack, subtitleTrack)
-        observeAudioRoute()
         let startPaused = nextLoadPaused
         nextLoadPaused = false
         guard let mpv else {
+            stopObservingAudio()
             let msg = "Failed to initialize libmpv playback engine."
             lastError = msg
             status = .failed(msg)
@@ -245,7 +249,19 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         videoPrimaries = ""
         videoGamma = ""
         isPaused = startPaused
+        pauseRequested = startPaused
         status = .loading
+        needsRouteReload = false
+        observeAudioRoute()
+        headphones.start(isPlaying: { [weak self] in
+            guard let self, self.isActivePlayback, !self.eofReached else { return nil }
+            switch self.status {
+            case .idle, .failed, .ended: return nil
+            case .loading, .playing, .buffering, .paused: return !self.pauseRequested && !self.isPaused
+            }
+        }, setPlaying: { [weak self] playing in
+            if playing { self?.resumePlayback() } else { self?.pause() }
+        })
 
         // Configure per-stream headers and native resume position before loadfile.
         if headers.isEmpty {
@@ -271,7 +287,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         // Unpause AFTER loadfile (and again on FILE_LOADED) so keep-open=yes EOF pause on the
         // previous episode can never leave an in-place next episode paused at 0:00. A load coming
         // back to the app stays paused on its first frame instead.
-        mpv_set_property_string(mpv, "pause", startPaused ? "yes" : "no")
+        mpv_set_property_string(mpv, "pause", pauseRequested ? "yes" : "no")
     }
 
     private var nextLoadPaused = false
@@ -373,12 +389,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     /// Headphones joining can leave libmpv's audio unit writing to the old route, which freezes the
-    /// picture with it: reopen the output against the new one. (Headphones leaving pause playback;
-    /// the freeze watchdog covers a stuck output after Play.)
+    /// picture with it. This observer only repairs the output; HeadphonePlayback owns transport.
+    /// If still paused when the device joins, wait for an actual Play before reopening the output.
     ///
     /// Reopening the output reactivates the audio session, which interrupts whatever else is playing,
     /// and reconfigures the route, which posts more route changes. So it happens only while this app
-    /// plays (a backgrounded player is paused), only for a device arriving or leaving (never for the
+    /// plays (a backgrounded player is paused), only for a device arriving (never for the
     /// configuration changes a reload itself causes), and at most once every few seconds.
     private func observeAudioRoute() {
         guard routeObserver == nil else { return }
@@ -390,17 +406,31 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                   reason == .newDeviceAvailable
             else { return }
             MainActor.assumeIsolated {
-                guard let self, self.isActivePlayback, self.fileLoaded, !self.isPaused,
-                      Date().timeIntervalSince(self.lastRouteReload) > 5 else { return }
-                self.lastRouteReload = Date()
-                playbackLog.info("audio route changed (\(raw)): reopening the audio output")
-                self.reloadAudioOutput()
+                guard let self, self.isActivePlayback, self.fileLoaded, !self.eofReached else { return }
+                self.needsRouteReload = true
+                if !self.isPaused { self.reloadRouteIfNeeded() }
             }
         }
     }
 
     private var routeObserver: NSObjectProtocol?
+    private var needsRouteReload = false
     private var lastRouteReload = Date.distantPast
+
+    private func reloadRouteIfNeeded() {
+        guard needsRouteReload else { return }
+        needsRouteReload = false
+        guard Date().timeIntervalSince(lastRouteReload) > 5 else { return }
+        lastRouteReload = Date()
+        reloadAudioOutput()
+    }
+
+    private func stopObservingAudio() {
+        headphones.stop()
+        if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
+        routeObserver = nil
+        needsRouteReload = false
+    }
 
     /// "eng" → "eng,en": mpv matches the tag the file carries, which is either.
     static func mpvLanguages(_ code: String) -> String {
@@ -419,7 +449,17 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     public func play() {
+        headphones.cancelResume()
+        // A stopped engine (the error screen) takes no audio from other apps. HeadphonePlayback
+        // already activated and checked the route before calling resumePlayback itself.
+        if isActivePlayback { NowPlayingCoordinator.shared.reassertAudioSession() }
+        resumePlayback()
+    }
+
+    private func resumePlayback() {
         guard let mpv else { return }
+        pauseRequested = false
+        reloadRouteIfNeeded()
         if eofReached {
             // Replay from start if user hits Play after natural EOF.
             eofReached = false
@@ -429,13 +469,12 @@ public final class MPVPlaybackEngine: PlaybackEngine {
         mpv_set_property_string(mpv, "pause", "no")
         isPaused = false
         if case .paused = status { status = .playing }
-        // A stopped engine (the error screen) plays nothing, so it takes no audio from other apps.
-        if isActivePlayback { NowPlayingCoordinator.shared.reassertAudioSession() }
     }
 
     /// Pauses a file another start is about to replace, keeping its picture, and drops its own
     /// pending and future start retries so it can't unpause and reload under the new start.
     public func holdForReplacement() {
+        stopObservingAudio()
         preFirstFrameRetryTask?.cancel()
         preFirstFrameRetryTask = nil
         preFirstFrameRetryCount = Int.max
@@ -443,7 +482,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     public func pause() {
+        headphones.cancelResume()
         guard let mpv else { return }
+        pauseRequested = true
         mpv_set_property_string(mpv, "pause", "yes")
         isPaused = true
         if isActivePlayback, !eofReached, case .failed = status {
@@ -526,7 +567,9 @@ public final class MPVPlaybackEngine: PlaybackEngine {
     }
 
     public func stop() {
+        stopObservingAudio()
         nextLoadPaused = false
+        pauseRequested = false
         setSubtitlesRaised(false)
         preFirstFrameRetryTask?.cancel()
         preFirstFrameRetryTask = nil
@@ -655,8 +698,8 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 // Reset one-shot start position so future loads start from 0 unless specified.
                 mpv_set_property_string(mpv, "start", "none")
                 fileLoaded = true
-                if loadPending && !isPaused {
-                    mpv_set_property_string(mpv, "pause", "no")
+                if loadPending {
+                    mpv_set_property_string(mpv, "pause", pauseRequested ? "yes" : "no")
                 }
                 let fSize = getInt64("file-size")
                 if fSize > 0 { initialFileSize = fSize }
@@ -667,7 +710,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
                 playbackLog.info("file loaded duration=\(self.duration, format: .fixed(precision: 1)) pos=\(self.getDouble("time-pos"), format: .fixed(precision: 1)) size=\(fSize)")
 
             case MPV_EVENT_PLAYBACK_RESTART:
-                guard isActivePlayback else { break }
+                guard isActivePlayback, fileLoaded else { break }
                 if loadPending {
                     loadPending = false
                     if ttffMs == nil, let started = loadStartedAt {
@@ -780,14 +823,13 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             }
 
         case .pause:
-            guard prop.format == MPV_FORMAT_FLAG, let data = prop.data else { return }
-            let paused = data.assumingMemoryBound(to: Int32.self).pointee != 0
-            isPaused = paused
+            // Before the first frame, only play/pause can change intent. A queued property event
+            // from the replaced file must not unpause this file at FILE_LOADED or on retry.
+            guard !loadPending, prop.format == MPV_FORMAT_FLAG else { return }
             if case .failed = status { return }
             if eofReached { return }
-            if !loadPending {
-                status = paused ? .paused : (getFlag("paused-for-cache") ? .buffering : .playing)
-            }
+            isPaused = getFlag("pause")
+            status = isPaused ? .paused : (getFlag("paused-for-cache") ? .buffering : .playing)
 
         case .pausedForCache:
             guard prop.format == MPV_FORMAT_FLAG, let data = prop.data else { return }
@@ -955,6 +997,7 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             effectiveAudioVideoDuration = effectiveAudioVideoDuration ?? currentTime
         }
         endReason = .verifiedAudioVideoEnd
+        headphones.cancelResume()
         eofReached = true
         isPaused = true
         status = .ended
@@ -1013,13 +1056,14 @@ public final class MPVPlaybackEngine: PlaybackEngine {
             } else {
                 mpv_set_property_string(mpv, "start", "none")
             }
-            mpv_set_property_string(mpv, "pause", self.isPaused ? "yes" : "no")
+            mpv_set_property_string(mpv, "pause", self.pauseRequested ? "yes" : "no")
             self.runCommand(["loadfile", retryURL.absoluteString, "replace", "-1", self.loadedTrackOptions])
         }
         return true
     }
 
     private func handlePlaybackError(_ detail: String) {
+        stopObservingAudio()
         endReason = .networkInterruption
         eofReached = false
         isPaused = true

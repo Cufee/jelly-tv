@@ -13,6 +13,8 @@ public protocol PlaybackEngine: AnyObject {
     var currentTime: Double { get }
     var duration: Double { get }
     var isPaused: Bool { get }
+    /// An automatic retry must honor a pause, but not a clock that stopped because playback failed.
+    var pauseRequested: Bool { get }
     var eofReached: Bool { get }
     /// Why playback ended or stopped; distinguishes natural A/V end (even on subtitle-inflated MKVs)
     /// from truncated network streams, manual stops, and seeks past end.
@@ -127,6 +129,10 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
     public private(set) var preferredDisplayCriteria: DisplayCriteria?
 
     private let player = AVPlayer()
+    private let headphones = HeadphonePlayback()
+    // AVPlayer may already report .paused when tvOS tells us the headphones went away.
+    public private(set) var pauseRequested = false
+    private var nextLoadPaused = false
 
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
@@ -140,8 +146,14 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
         installPeriodicObserver()
     }
 
+    public func pauseNextLoad() { nextLoadPaused = true }
+
     public func load(url: URL, headers: [String: String] = [:], startTime: Double = 0) {
         cleanupItemObservers()
+        pauseRequested = nextLoadPaused
+        nextLoadPaused = false
+        isPaused = pauseRequested
+        if isPaused { player.pause() }
         loadStartedAt = Date()
         pendingStartTime = startTime
         ttffMs = nil
@@ -181,18 +193,27 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
             forName: AVPlayerItem.didPlayToEndTimeNotification,
             object: item,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleEOF()
+        ) { [weak self, weak item] _ in
+            Task { @MainActor [weak self, weak item] in
+                guard let self, let item, self.player.currentItem === item else { return }
+                self.handleEOF()
             }
         }
 
         player.replaceCurrentItem(with: item)
         player.defaultRate = rate
-        player.play()
+        headphones.start(isPlaying: { [weak self, weak item] in
+            guard let self, let item, self.player.currentItem === item,
+                  item.status != .failed, self.player.status != .failed, !self.eofReached else { return nil }
+            return !self.pauseRequested
+        }, setPlaying: { [weak self] playing in
+            if playing { self?.play() } else { self?.pause() }
+        })
+        if !pauseRequested { player.play() }
     }
 
     private func handleItemStatusChange(_ item: AVPlayerItem) {
+        guard player.currentItem === item else { return }
         switch item.status {
         case .readyToPlay:
             let sec = item.duration.seconds
@@ -219,6 +240,7 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
             let err = item.error?.localizedDescription ?? "AVPlayerItem failed to load"
             lastError = err
             status = .failed(err)
+            headphones.stop()
             isPaused = true
         case .unknown:
             status = .loading
@@ -228,6 +250,7 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
     }
 
     private func handleTimeControlStatus(_ tc: AVPlayer.TimeControlStatus) {
+        guard player.currentItem != nil else { return }
         switch tc {
         case .playing:
             isPaused = false
@@ -251,6 +274,7 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
     }
 
     private func handleEOF() {
+        headphones.cancelResume()
         eofReached = true
         endReason = .verifiedAudioVideoEnd
         isPaused = true
@@ -336,12 +360,16 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
     }
 
     public func play() {
+        headphones.cancelResume()
+        pauseRequested = false
         player.defaultRate = rate
         player.play()
         isPaused = false
     }
 
     public func pause() {
+        headphones.cancelResume()
+        pauseRequested = true
         player.pause()
         isPaused = true
     }
@@ -389,6 +417,9 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
     }
 
     public func stop() {
+        headphones.stop()
+        nextLoadPaused = false
+        pauseRequested = false
         player.pause()
         cleanupItemObservers()
         player.replaceCurrentItem(with: nil)
@@ -412,4 +443,3 @@ public final class AVPlayerPlaybackEngine: PlaybackEngine {
         }
     }
 }
-

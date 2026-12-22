@@ -132,8 +132,8 @@ final class PlaybackController: Identifiable {
     /// The app went to the background with this player open: where it stopped, and when.
     private(set) var parkedPosition: Double?
     private var parkedAt: Date?
-    /// Back in the app, nothing plays until the viewer presses Play: every load (a retry, an automatic
-    /// switch) opens paused, and Up Next doesn't move on by itself.
+    /// Back in the app, or automatically replacing a paused stream, nothing plays until the viewer
+    /// presses Play. Each load opens paused, and Up Next doesn't move on by itself.
     private(set) var awaitingPlay = false
     /// Away longer than this, coming back lands on the title's page (with Resume) instead.
     static let parkLimit: TimeInterval = 4 * 60 * 60
@@ -402,6 +402,7 @@ final class PlaybackController: Identifiable {
         let runtime = Ticks.seconds(itemTicks ?? playing?.runTimeTicks)
         let duration = engine.duration
         if PlaybackRules.isPlaceholderClip(duration: duration, runtime: runtime) {
+            if engine.pauseRequested { awaitingPlay = true }
             engine.stop()
             startFailed("stream is \(Int(duration)) s of a \(Int(runtime)) s item (placeholder clip)")
             return
@@ -452,6 +453,7 @@ final class PlaybackController: Identifiable {
         }
         reopenedAfterEarlyEnd = true
         showNotice("The stream stopped. Reconnecting…")
+        if engine.pauseRequested { awaitingPlay = true }
         endSession()
         begin(at: position, sourceId: playing?.id ?? requestedSourceId, kind: .retry)
     }
@@ -516,6 +518,9 @@ final class PlaybackController: Identifiable {
                 return
             }
             self.showNotice("\(from) \(reason). Trying \(SourceLabel(next).shortTitle).")
+            // The headphones may have disconnected while we waited for the release list. The
+            // replacement has its own observers and must not start on the fallback speakers.
+            if self.engine.pauseRequested { self.awaitingPlay = true }
             self.switchSource(to: next.id, byViewer: false)
         }
     }

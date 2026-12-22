@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import JellyTV
 
@@ -13,6 +14,43 @@ final class JellyTVTests: XCTestCase {
     }
 
     // MARK: Resume and progress
+
+    @MainActor
+    func testDisconnectWhileOpeningStaysPausedWhenTheFileLoads() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).caf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1))
+        let silence = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 240000))
+        silence.frameLength = silence.frameCapacity
+        silence.floatChannelData?[0].update(repeating: 0, count: Int(silence.frameLength))
+        try AVAudioFile(forWriting: url, settings: format.settings).write(from: silence)
+
+        let engines: [any PlaybackEngine] = [AVPlayerPlaybackEngine(), MPVPlaybackEngine()]
+        for engine in engines {
+            defer { engine.stop() }
+            engine.load(url: url, headers: [:], startTime: 0)
+            XCTAssertFalse(engine.isPaused, engine.engineName)
+            NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: nil, userInfo: [
+                AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue
+            ])
+            XCTAssertTrue(engine.isPaused, engine.engineName)
+            let deadline = Date().addingTimeInterval(5)
+            while engine.duration == 0, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertGreaterThan(engine.duration, 0, engine.engineName)
+            XCTAssertTrue(engine.isPaused, engine.engineName)
+            // An explicit second pause supersedes the disconnect. An arrival can't undo it.
+            engine.pause()
+            NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: nil, userInfo: [
+                AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue
+            ])
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertTrue(engine.isPaused, engine.engineName)
+            engine.play()
+            XCTAssertFalse(engine.isPaused, engine.engineName)
+        }
+    }
 
     func testResumeOnlyBetweenFiveSecondsAndNinetyPercent() {
         XCTAssertEqual(PlaybackRules.resumeSeconds(saved: 4, runtime: 1680), 0)
@@ -475,6 +513,20 @@ final class PlaybackControllerTests: XCTestCase {
         XCTAssertEqual(engine.loads.count, 1)
     }
 
+    func testAutomaticReconnectPreservesAPauseButNotAFailedClock() async throws {
+        for paused in [false, true] {
+            StubURLProtocol.reset()
+            serve()
+            let (controller, engine) = try await playingController()
+            defer { controller.close() }
+            if paused { engine.pause() }
+            engine.isPaused = true
+            engine.status = .failed("stream lost")
+            try await waitUntil { engine.loads.count == 2 }
+            XCTAssertEqual(engine.isPaused, paused)
+        }
+    }
+
     func testASeekThatHasntLandedIsNeitherReportedNorResumedFrom() async throws {
         serve()
         let (controller, engine) = try await playingController(start: 600)
@@ -808,6 +860,8 @@ final class FakeEngine: PlaybackEngine {
     var currentTime: Double = 0
     var duration: Double = 0
     var isPaused = false
+    var pauseRequested = false
+    private var nextLoadPaused = false
     var eofReached = false
     var endReason: PlaybackEndReason = .none
     var effectiveAudioVideoDuration: Double?
@@ -825,13 +879,17 @@ final class FakeEngine: PlaybackEngine {
 
     func makeVideoSurface() -> PlatformView { PlatformView() }
     func setRate(_ rate: Float) { self.rate = rate }
+    func pauseNextLoad() { nextLoadPaused = true }
     func load(url: URL, headers: [String: String], startTime: Double) {
         loads.append(Load(url: url.absoluteString, start: startTime))
+        isPaused = nextLoadPaused
+        pauseRequested = nextLoadPaused
+        nextLoadPaused = false
         status = .loading
     }
-    func play() { isPaused = false }
-    func pause() { isPaused = true }
-    func togglePlayPause() { isPaused.toggle() }
+    func play() { isPaused = false; pauseRequested = false }
+    func pause() { isPaused = true; pauseRequested = true }
+    func togglePlayPause() { if isPaused { play() } else { pause() } }
     func seek(to seconds: Double) { currentTime = seconds }
     func seekRelative(by deltaSeconds: Double) { currentTime += deltaSeconds }
     func selectAudioTrack(id: String) {}
@@ -840,6 +898,8 @@ final class FakeEngine: PlaybackEngine {
     func stop() {
         status = .idle
         isPaused = true
+        pauseRequested = false
+        nextLoadPaused = false
         currentTime = 0
         duration = 0
         eofReached = false
