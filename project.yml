@@ -13,7 +13,7 @@ settings:
 packages:
   TVUIKit:
     url: https://github.com/Cufee/tv-kit.git
-    revision: d45c1abb97e76a54b01694894130d42732798029
+    revision: f7797dc6bb1504641a89999722a481441bff7b88
   MPVKit:
     url: https://github.com/mpvkit/MPVKit
     exactVersion: "1.1.0-n9.0.2"

@@ -527,6 +527,83 @@ final class PlaybackControllerTests: XCTestCase {
         }
     }
 
+    private nonisolated static func disconnectAndReconnect() {
+        for reason in [AVAudioSession.RouteChangeReason.oldDeviceUnavailable, .newDeviceAvailable] {
+            NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: nil, userInfo: [
+                AVAudioSessionRouteChangeReasonKey: reason.rawValue
+            ])
+        }
+    }
+
+    func testLossDuringReconnect() async throws {
+        for duringLookup in [false, true] {
+            StubURLProtocol.reset()
+            let info = playbackInfo(first: "item")
+            StubURLProtocol.handler = { request in
+                let path = request.url!.path
+                guard path.hasSuffix("/PlaybackInfo") else { return (204, Data(), 0) }
+                if duringLookup, StubURLProtocol.handledPaths.contains(path) { Self.disconnectAndReconnect() }
+                return (200, info, 0)
+            }
+            let (controller, engine) = try await playingController()
+            defer { controller.close() }
+            engine.status = .failed("stream lost")
+            engine.isPaused = true
+            if !duringLookup { Self.disconnectAndReconnect() }
+            try await waitUntil { engine.loads.count == 2 }
+            XCTAssertTrue(engine.isPaused)
+            XCTAssertTrue(controller.awaitingPlay)
+        }
+    }
+
+    func testLossDuringPlaceholderLookup() async throws {
+        let first = playbackInfo(first: "item")
+        let alternate = playbackInfo(first: "alternate")
+        let list = Data(#"{"Id":"item","Name":"Film","Type":"Movie","MediaSources":[{"Id":"item"},{"Id":"alternate"}]}"#.utf8)
+        StubURLProtocol.handler = { request in
+            let path = request.url!.path
+            if path == "/Items/item" {
+                Self.disconnectAndReconnect()
+                return (200, list, 0)
+            }
+            if path.hasSuffix("/PlaybackInfo") {
+                return (200, StubURLProtocol.paths.contains("/Items/item") ? alternate : first, 0)
+            }
+            return (404, Data(), 0)
+        }
+        let (controller, engine) = makeController()
+        defer { controller.close() }
+        controller.start()
+        try await waitUntil { !engine.loads.isEmpty }
+        engine.duration = 30
+        engine.ttffMs = 50
+        engine.status = .playing
+        try await waitUntil { engine.loads.count == 2 }
+        XCTAssertEqual(controller.playing?.id, "alternate")
+        XCTAssertTrue(engine.isPaused)
+    }
+
+    func testLossDuringEndCountdown() async throws {
+        serve()
+        let episode = BaseItem(id: "item", name: "Pilot", type: .episode, runTimeTicks: 60_000_000_000)
+        let next = BaseItem(id: "next", name: "Second", type: .episode, runTimeTicks: 60_000_000_000)
+        let (controller, engine) = try await playingController(start: 6000, queue: [episode, next], upNextSeconds: 1)
+        defer { controller.close() }
+        engine.eofReached = true
+        engine.endReason = .verifiedAudioVideoEnd
+        engine.isPaused = true
+        engine.status = .ended
+        try await waitUntil { controller.countdownSeconds == 1 }
+        Self.disconnectAndReconnect()
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(engine.loads.count, 1)
+        XCTAssertNil(controller.countdownSeconds)
+        XCTAssertTrue(controller.showsUpNext)
+        controller.playNext()
+        try await waitUntil { engine.loads.count == 2 }
+        XCTAssertFalse(engine.isPaused)
+    }
+
     func testASeekThatHasntLandedIsNeitherReportedNorResumedFrom() async throws {
         serve()
         let (controller, engine) = try await playingController(start: 600)

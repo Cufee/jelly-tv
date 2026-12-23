@@ -100,6 +100,7 @@ final class PlaybackController: Identifiable {
     private var monitorTask: Task<Void, Never>?
     private var countdownTask: Task<Void, Never>?
     private var sourcesTask: Task<Void, Never>?
+    private let automaticStartGuard = HeadphonePlayback()
     private var reportedPlaying = false
     /// A report reached the queue in this presentation, so the server's watch state may have changed.
     private var sentReport = false
@@ -295,7 +296,6 @@ final class PlaybackController: Identifiable {
         // The static stream ignores StartTimeTicks; libmpv seeks to the position itself. Tracks are
         // chosen before the file opens, so a dual-audio release starts in the item's own language.
         engine.applyPreferences(preferences)
-        if awaitingPlay { engine.pauseNextLoad() }
         var tracks = PlaybackRules.initialTracks(for: first, preferences: preferences)
         // Reopening the same release (a reconnect, or coming back to the app) keeps the exact tracks
         // the viewer picked in it, such as a commentary in their language.
@@ -305,6 +305,8 @@ final class PlaybackController: Identifiable {
             pickedTracks = nil
         }
         playbackLog.info("tracks aid \(tracks.audio, privacy: .public) sid \(tracks.subtitle, privacy: .public)")
+        automaticStartGuard.recheckRoute()
+        if awaitingPlay { engine.pauseNextLoad() }
         engine.load(url: url, headers: [:], startTime: position, audioTrack: tracks.audio, subtitleTrack: tracks.subtitle)
     }
 
@@ -312,6 +314,14 @@ final class PlaybackController: Identifiable {
 
     private func startMonitor() {
         guard monitorTask == nil else { return }
+        // The engine owns resume for its file. Keep listening across loads so a loss queued
+        // at failure or EOF still blocks the controller's next automatic start.
+        automaticStartGuard.startPauseOnly { [weak self] in
+            guard let self else { return }
+            self.awaitingPlay = true
+            self.countdownTask?.cancel()
+            self.autoNext.cancelCountdown()
+        }
         monitorTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -319,6 +329,12 @@ final class PlaybackController: Identifiable {
                 self.tick()
             }
         }
+    }
+
+    private func stopMonitor() {
+        monitorTask?.cancel()
+        monitorTask = nil
+        automaticStartGuard.stop()
     }
 
     private func tick() {
@@ -348,7 +364,7 @@ final class PlaybackController: Identifiable {
                 autoSwitch(because: "didn't start")
             }
         case .playing:
-            if awaitingPlay, !engine.isPaused { awaitingPlay = false }
+            if awaitingPlay, engineIsLive, !engine.isPaused { awaitingPlay = false }
             if case .failed(let detail) = engine.status {
                 // A cut stream (or a stuck audio route) gets one reopen where it stopped.
                 if reopenedAfterEarlyEnd { playbackFailed(detail) } else { streamEndedEarly() }
@@ -595,8 +611,8 @@ final class PlaybackController: Identifiable {
         if !engine.isPaused { engine.pause() }
         endSession()
         generation += 1
-        for task in [startTask, progressPollTask, statsPollTask, monitorTask, countdownTask] { task?.cancel() }
-        monitorTask = nil
+        for task in [startTask, progressPollTask, statsPollTask, countdownTask] { task?.cancel() }
+        stopMonitor()
         autoNext.cancelCountdown()
         engine.stop()
         parkedPosition = position
@@ -665,7 +681,8 @@ final class PlaybackController: Identifiable {
         closed = true
         reportedPlaying = false
         generation += 1
-        for task in [startTask, progressPollTask, statsPollTask, monitorTask, countdownTask, sourcesTask] { task?.cancel() }
+        for task in [startTask, progressPollTask, statsPollTask, countdownTask, sourcesTask] { task?.cancel() }
+        stopMonitor()
         engine.stop()
         playbackLog.info("close at \(position, format: .fixed(precision: 1)) reported \(stopped != nil)")
         if let stopped { send(.stopped, stopped) }
@@ -843,6 +860,12 @@ final class PlaybackController: Identifiable {
     /// The countdown ran out: the next episode starts. The kit asks "Still Watching?" before that,
     /// when the countdown begins (`stillWatchingAfter`).
     private func autoAdvance() {
+        automaticStartGuard.recheckRoute()
+        guard !awaitingPlay else {
+            // The last tick already moved Up Next to .advancing. Keep Play Next available.
+            autoNext.resetForNewEpisode()
+            return
+        }
         playNext(automatic: true)
     }
 
@@ -1131,6 +1154,7 @@ final class PlaybackController: Identifiable {
         phase = .failed
         failureMessage = message
         failureDetail = detail.flatMap { $0 == message ? nil : ($0.count > 160 ? $0.prefix(159) + "…" : $0) }
+        stopMonitor()
         engine.stop()
         // The error screen plays nothing: give the speakers back to other apps.
         NowPlayingCoordinator.shared.releaseAudio()
